@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shadow Sync</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<style>
+:root{--bg:#0d0b16;--panel:#191528;--ink:#efeaff;--mut:#9c93b8;--light:#ffc453;--shadow:#8f7bff;--line:#322a4d}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font:14px/1.35 system-ui,sans-serif}
+body{-webkit-user-select:none;-moz-user-select:none;-ms-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:none}
+button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:4px 9px;cursor:pointer}
+button:hover{border-color:var(--mut)}
+#app{display:flex;flex-direction:column;height:100%;padding:4px;gap:4px;padding:max(4px,env(safe-area-inset-top)) max(4px,env(safe-area-inset-right)) max(4px,env(safe-area-inset-bottom)) max(4px,env(safe-area-inset-left))}
+#hud{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:center;flex:none}
+#title{font-weight:700;margin-right:6px}
+#modes{display:flex;gap:3px}#modes button[aria-pressed=true]{background:var(--ink);color:var(--bg);font-weight:700}
+#meter{width:110px;font-size:12px;color:var(--mut)}#bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden}
+#fill{height:100%;width:100%;background:linear-gradient(90deg,var(--light),var(--shadow))}
+#wrap{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center}
+#stage{position:absolute;overflow:hidden}
+canvas{width:100%;height:100%;display:block}
+#tip{position:absolute;left:0;right:0;top:46.67%;height:6.66%;display:flex;align-items:center;justify-content:center;text-align:center;color:var(--ink);font-size:clamp(11px,1.4vw,17px);white-space:nowrap;pointer-events:none}
+body.narrow #tip{position:fixed;top:auto;bottom:76px;height:auto;white-space:normal;padding:0 12px}
+#overlay{position:fixed;inset:0;z-index:5;background:rgba(13,11,22,.95);display:flex;flex-direction:column;align-items:center;justify-content:safe center;gap:10px;padding:10px;text-align:center;overflow:auto;touch-action:pan-y}
+#overlay[hidden]{display:none}
+#overlay h1{font-size:clamp(24px,5vw,40px);letter-spacing:.12em;line-height:1.1}
+#overlay h1 b{color:var(--light)}#overlay h1 i{font-style:normal;color:var(--shadow)}
+#levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;width:min(100%,560px)}
+#levels button small{display:block;color:var(--mut);font-size:12px}
+.go{background:var(--light);color:#1c1200;border-color:var(--light);font-weight:700}
+.mut{color:var(--mut);font-size:13px;max-width:64ch}
+#touch{display:none;justify-content:space-between;flex:none}
+#touch div{display:flex;gap:8px}#touch button{min-width:70px;height:54px;font-size:18px}
+body.touch #touch{display:flex}
+@media (max-width:760px){#title{display:none}#hud button{padding:4px 7px;font-size:13px}#meter{width:80px}#levels{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-height:480px){#levels{grid-template-columns:repeat(3,minmax(0,1fr))}#overlay h1{font-size:22px}}
+</style>
+</head>
+<body>
+<main id="app">
+  <div id="hud">
+    <span id="title">Shadow Sync</span>
+    <div id="modes" role="group" aria-label="Who moves">
+      <button data-m="0" aria-pressed="true">Both</button><button data-m="1" aria-pressed="false">Light</button><button data-m="2" aria-pressed="false">Shadow</button>
+    </div>
+    <div id="meter"><span id="mtext">Anchor</span><div id="bar"><div id="fill"></div></div></div>
+    <button id="restart">Restart</button>
+    <button id="menu">Levels</button>
+    <button id="mute">Sound on</button>
+  </div>
+  <div id="wrap"><div id="stage"><canvas id="c" width="960" height="600" aria-label="Game board"></canvas><p id="tip"></p></div></div>
+  <div id="touch">
+    <div><button data-k="l" aria-label="Left">◀</button><button data-k="r" aria-label="Right">▶</button></div>
+    <div><button data-k="s">Switch</button><button data-k="j">Jump</button></div>
+  </div>
+</main>
+<div id="overlay" hidden></div>
+<script>
+/* ---------- Shadow Sync: deterministic game core (no DOM) ---------- */
+const T = 40, COLS = 24, ROWS = 7, PW = 24, PH = 32;
+const SPEED = 4, GRAV = 0.65, JUMPV = -10, MAXFALL = 10, COYOTE = 6, BUFFER = 6, CRUMBLE = 36;
+
+/* Each lane is 7 rows of 24.  # wall  P start  G gate  ^ floor spikes  v hanging spikes  ~ crumbling
+   a b c = pressure plates   A B C = doors opened by the matching plate (either world) */
+const F = '########################', E = '........................';
+
+const LEVELS = [
+  { name: 'Mirror, Mirror', energy: 8,
+    tip: 'Move: arrows or ◀ ▶. Jump: Space or Jump. Shadow goes the opposite way. Walls hold a twin.',
+    light:  [E,E,E,E,E, '.P.........#.........G..', F],
+    shadow: [E,E,E,E,E, '..G..........#........P.', F] },
+
+  { name: 'Do Not Jump', energy: 8,
+    tip: 'Hanging spikes punish jumping. Press E or Switch to move one twin alone (uses anchor energy).',
+    light:  [E,E,E,E,E, '.P......^......^^....G..', F],
+    shadow: [E,E,E,'..............###.......','..............vvv.......', '..G.....^^............P.', F] },
+
+  { name: 'Weight of a Shadow', energy: 9,
+    tip: 'Plates open doors, even in the other world. Leave one twin on a plate and move the other.',
+    light:  ['............A...........','............A...........','............A...........','............A...........','............A...........', '.P..........A...b....G..', F],
+    shadow: ['.........B..............','.........B..............','.........B..............','.........B..............','.........B..............', '..G......B.........a..P.', F] },
+
+  { name: 'Sawmill', energy: 9,
+    tip: 'Saws never stop. Read the rhythm in BOTH worlds before you commit.',
+    light:  [E,E,E,E,E, '.P...........^.......G..', F],
+    shadow: [E,E,E,E,E, '..G........#..........P.', F],
+    saws: [ {w:0, x0:8, y0:1, x1:8, y1:5, period:240, offset:220},
+            {w:0, x0:17, y0:5, x1:17, y1:1, period:120, offset:90},
+            {w:1, x0:16, y0:5, x1:16, y1:1, period:240, offset:20},
+            {w:1, x0:6, y0:1, x1:6, y1:5, period:120, offset:60} ] },
+
+  { name: 'Thin Ice', energy: 10,
+    tip: 'Cracked tiles fall soon after you step on them. Lasers blink before they fire.',
+    light:  [E,E,E,E,E, '.P...................G..', '######~~~~~~~~~~########'],
+    shadow: [E,E,E,E,E, '..G...................P.', '#####~~~~########..#####'],
+    lasers: [ {w:0, x:18, y0:0, y1:5, period:240, on:130, offset:0},
+              {w:1, x:13, y0:0, y1:5, period:240, on:140, offset:0} ] },
+
+  { name: 'Convergence', energy: 16,
+    tip: 'Everything at once. Work out who holds which plate before your first step.',
+    light:  ['......C.......A.........','......C.......A.........','......C.......A.........','......C.......A.........','......C.......A.........', '.P....C.......A.^..b.G..', '#########~~#############'],
+    shadow: ['.......B................','.......B................','.......B................','.......B................','.......B................', '..G....B...a..^....c..P.', F],
+    saws: [ {w:0, x0:12, y0:1, x1:12, y1:5, period:240, offset:0} ],
+    lasers: [ {w:1, x:4, y0:0, y1:5, period:240, on:110, offset:0} ] },
+];
+
+function parse(def) {
+  const lanes = [def.light, def.shadow], L = { def, grid: [], start: [], goal: [], plates: [], doors: [], crumbles: [], saws: def.saws || [], lasers: def.lasers || [] };
+  for (let w = 0; w < 2; w++) {
+    const g = [];
+    for (let y = 0; y < ROWS; y++) {
+      const row = lanes[w][y];
+      if (row.length !== COLS) throw new Error(def.name + ' lane ' + w + ' row ' + y + ' len ' + row.length);
+      g.push(row.split(''));
+      for (let x = 0; x < COLS; x++) {
+        const c = row[x];
+        if (c === 'P') { L.start[w] = { x, y }; g[y][x] = '.'; }
+        else if (c === 'G') { L.goal[w] = { x, y }; g[y][x] = '.'; }
+        else if ('abc'.includes(c)) L.plates.push({ w, x, y, k: c });
+        else if ('ABC'.includes(c)) L.doors.push({ w, x, y, k: c.toLowerCase() });
+        else if (c === '~') { L.crumbles.push({ w, x, y }); g[y][x] = '~' + (L.crumbles.length - 1); }
+      }
+    }
+    L.grid.push(g);
+  }
+  return L;
+}
+
+function newActor(s) {
+  return { x: s.x * T + (T - PW) / 2, y: (s.y + 1) * T - PH, vy: 0, ground: true, coy: COYOTE, buf: 0, docked: false, face: 1 };
+}
+
+function newState(L, unlimited) {
+  return { t: 0, a: [newActor(L.start[0]), newActor(L.start[1])], crumble: L.crumbles.map(() => -1),
+           pressed: {}, open: {}, prevJ: false, solo: 0, budget: unlimited ? Infinity : L.def.energy * 60, dead: 0, won: false };
+}
+
+function hit(ax, ay, aw, ah, bx, by, bw, bh) { return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by; }
+
+function sawPos(s, t) {
+  let p = ((t + (s.offset || 0)) % s.period) / s.period; p = p < 0.5 ? p * 2 : 2 - p * 2;
+  return { x: (s.x0 + (s.x1 - s.x0) * p) * T + T / 2, y: (s.y0 + (s.y1 - s.y0) * p) * T + T / 2 };
+}
+function laserPhase(l, t) { return (t + l.offset) % l.period; }
+function laserOn(l, t) { return laserPhase(l, t) < l.on; }
+
+function solid(L, S, w, x, y) {
+  if (x < 0 || x >= COLS || y < 0) return true;
+  if (y >= ROWS) return false;
+  const c = L.grid[w][y][x];
+  if (c === '#') return true;
+  if (c[0] === '~') { const tm = S.crumble[+c.slice(1)]; return tm !== 0; }
+  if (c >= 'A' && c <= 'C') return !S.open[c.toLowerCase()];
+  return false;
+}
+
+function moveActor(L, S, w, a, dir, jumpPress) {
+  if (jumpPress) a.buf = BUFFER;
+  if (dir) a.face = dir;
+  /* horizontal */
+  if (dir) {
+    let nx = a.x + dir * SPEED;
+    const edge = dir > 0 ? nx + PW - 0.01 : nx, tx = Math.floor(edge / T);
+    const y0 = Math.floor(a.y / T), y1 = Math.floor((a.y + PH - 0.01) / T);
+    for (let ty = y0; ty <= y1; ty++) if (solid(L, S, w, tx, ty)) { nx = dir > 0 ? tx * T - PW : (tx + 1) * T; break; }
+    a.x = nx;
+  }
+  /* jump */
+  if (a.buf > 0 && a.coy > 0) { a.vy = JUMPV; a.buf = 0; a.coy = 0; a.ground = false; S.jumped = true; }
+  if (a.buf > 0) a.buf--;
+  /* vertical */
+  a.vy = Math.min(MAXFALL, a.vy + GRAV);
+  let ny = a.y + a.vy;
+  const x0 = Math.floor(a.x / T), x1 = Math.floor((a.x + PW - 0.01) / T);
+  a.ground = false;
+  const ty = Math.floor((a.vy > 0 ? ny + PH - 0.01 : ny) / T);
+  for (let tx = x0; tx <= x1; tx++) if (solid(L, S, w, tx, ty)) {
+    if (a.vy > 0) { ny = ty * T - PH; a.ground = true; } else ny = (ty + 1) * T;
+    a.vy = 0; break;
+  }
+  a.y = ny;
+  if (a.ground) a.coy = COYOTE; else if (a.coy > 0) a.coy--;
+}
+
+/* input: {l,r,j,mode}  mode 0 = both (synced), 1 = Light only, 2 = Shadow only */
+function step(L, S, input) {
+  if (S.dead || S.won) return;
+  S.jumped = false;
+  /* plates and doors are read from where everyone stands now */
+  const pressed = {};
+  for (const p of L.plates) {
+    const a = S.a[p.w];
+    if (hit(a.x, a.y, PW, PH, p.x * T + 6, p.y * T + 30, T - 12, 10)) pressed[p.k] = true;
+  }
+  const open = Object.assign({}, pressed);
+  for (const d of L.doors) {           /* a door never closes on someone */
+    const a = S.a[d.w];
+    if (S.open[d.k] && hit(a.x, a.y, PW, PH, d.x * T, d.y * T, T, T)) open[d.k] = true;
+  }
+  S.pressed = pressed; S.open = open;
+
+  let mode = input.mode;
+  if (mode && S.solo >= S.budget) mode = 0;
+  S.mode = mode;
+  const dir = (input.r ? 1 : 0) - (input.l ? 1 : 0);
+  const jp = input.j && !S.prevJ; S.prevJ = !!input.j;
+  if (mode && (input.l || input.r || input.j) && !S.a[2 - mode].docked && !S.a[mode - 1].docked) S.solo++;
+
+  for (let w = 0; w < 2; w++) {
+    const a = S.a[w];
+    if (a.docked) continue;
+    const on = mode === 0 || mode === w + 1;
+    moveActor(L, S, w, a, on ? (w === 0 ? dir : -dir) : 0, on && jp);
+  }
+  /* crumbling floor */
+  for (let i = 0; i < L.crumbles.length; i++) {
+    const c = L.crumbles[i], a = S.a[c.w];
+    if (S.crumble[i] < 0) {
+      if (a.ground && !a.docked && hit(a.x, a.y + 1, PW, PH, c.x * T, c.y * T, T, T)) S.crumble[i] = CRUMBLE;
+    } else if (S.crumble[i] > 0) S.crumble[i]--;
+  }
+  S.t++;
+  /* hazards */
+  for (let w = 0; w < 2; w++) {
+    const a = S.a[w];
+    if (a.docked) continue;
+    let dead = a.y > ROWS * T;
+    const x0 = Math.floor(a.x / T), x1 = Math.floor((a.x + PW) / T), y0 = Math.floor(a.y / T), y1 = Math.floor((a.y + PH) / T);
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++)
+      if (y >= 0 && y < ROWS && L.grid[w][y][x] === '^' && hit(a.x + 3, a.y, PW - 6, PH, x * T + 5, y * T + 25, T - 10, 15)) dead = true;
+      else if (y >= 0 && y < ROWS && L.grid[w][y][x] === 'v' && hit(a.x + 3, a.y, PW - 6, PH, x * T + 5, y * T, T - 10, 15)) dead = true;
+    for (const s of L.saws) if (s.w === w) {
+      const p = sawPos(s, S.t);
+      const cx = Math.max(a.x + 3, Math.min(p.x, a.x + PW - 3)), cy = Math.max(a.y + 3, Math.min(p.y, a.y + PH - 2));
+      if ((cx - p.x) ** 2 + (cy - p.y) ** 2 < 15 * 15) dead = true;
+    }
+    for (const l of L.lasers) if (l.w === w && laserOn(l, S.t))
+      if (hit(a.x + 3, a.y, PW - 6, PH, l.x * T + 17, l.y0 * T, 6, (l.y1 - l.y0 + 1) * T)) dead = true;
+    if (dead) S.dead |= (1 << w);
+  }
+  if (!S.dead) {
+    for (let w = 0; w < 2; w++) {
+      const a = S.a[w], g = L.goal[w];
+      if (!a.docked && a.ground && Math.abs(a.x + PW / 2 - (g.x * T + T / 2)) <= 12 && Math.abs(a.y + PH - (g.y + 1) * T) < 2) {
+        a.docked = true; a.x = g.x * T + (T - PW) / 2; S.docking = w + 1;
+      }
+    }
+    if (S.a[0].docked && S.a[1].docked) S.won = true;
+  }
+}
+
+/* ---------- presentation, input, sound ---------- */
+const $ = id => document.getElementById(id);
+const cv = $('c'), g = cv.getContext('2d');
+let SCALE = 1, showLabels = true;
+const LY = [0, 320];                       /* screen offset of each world */
+const WHO = ['#ffc453', '#8f7bff'], KEYC = { a: '#38e0c8', b: '#ff6fae', c: '#a6e34a' };
+const PARSED = LEVELS.map(parse);
+
+let save = { done: {}, unlimited: false, muted: false };
+try { Object.assign(save, JSON.parse(localStorage.getItem('shadowsync') || '{}')); } catch (e) {}
+const persist = () => { try { localStorage.setItem('shadowsync', JSON.stringify(save)); } catch (e) {} };
+
+let li = 0, L = PARSED[0], S = newState(L, save.unlimited), mode = 0, screen = 'menu', deaths = 0, deadFor = 0, parts = [], frame = 0;
+const held = { l: false, r: false, j: false };
+let jumpTap = false;
+
+/* sound */
+let ac;
+function beep(f, d = 0.08, type = 'square', vol = 0.04, to) {
+  if (save.muted) return;
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') ac.resume();
+    const o = ac.createOscillator(), v = ac.createGain(), t = ac.currentTime;
+    o.type = type; o.frequency.setValueAtTime(f, t); if (to) o.frequency.exponentialRampToValueAtTime(to, t + d);
+    v.gain.setValueAtTime(vol, t); v.gain.exponentialRampToValueAtTime(0.001, t + d);
+    o.connect(v).connect(ac.destination); o.start(t); o.stop(t + d);
+  } catch (e) {}
+}
+
+function setMode(m) {
+  if (screen !== 'play') return;
+  if (m && S.solo >= S.budget) { beep(110, 0.2); return; }
+  if (m !== mode) beep(m === 0 ? 520 : m === 1 ? 660 : 390, 0.07, 'triangle', 0.07);
+  mode = m; hud();
+}
+function load(i, keepDeaths) {
+  li = i; L = PARSED[i]; S = newState(L, save.unlimited); mode = 0; deadFor = 0; parts = []; jumpTap = false;
+  if (!keepDeaths) deaths = 0;
+  screen = 'play'; $('overlay').hidden = true; if (document.activeElement) document.activeElement.blur();
+  $('tip').textContent = LEVELS[i].tip; hud();
+}
+function hud() {
+  $('title').textContent = (li + 1) + '. ' + LEVELS[li].name + (deaths ? ' · falls ' + deaths : '');
+  for (const b of document.querySelectorAll('#modes button')) b.setAttribute('aria-pressed', String(+b.dataset.m === mode));
+  const inf = S.budget === Infinity, left = inf ? 1 : Math.max(0, 1 - S.solo / S.budget);
+  $('fill').style.width = left * 100 + '%';
+  $('mtext').textContent = inf ? 'Anchor ∞' : 'Anchor ' + Math.max(0, (S.budget - S.solo) / 60).toFixed(1) + 's';
+  $('mute').textContent = save.muted ? 'Sound off' : 'Sound on';
+}
+
+function showMenu() {
+  const resume = screen === 'play' || screen === 'paused';
+  screen = resume ? 'paused' : 'menu';
+  held.l = held.r = held.j = false;
+  const o = $('overlay'); o.hidden = false;
+  o.innerHTML = '<h1><b>SHADOW</b> <i>SYNC</i></h1>' +
+    '<p class="mut">Get both twins to their gates alive. Shadow moves in reverse.<br>Arrows or A D: move · Space: jump · E: switch who moves (or 1 2 3) · R: restart · M: levels</p>' +
+    '<div id="levels">' + LEVELS.map((d, i) => '<button data-l="' + i + '">' + (i + 1) + '. ' + d.name + '<small>' + (save.done[i] ? '✓ best ' + save.done[i] + 's' : 'not cleared') + '</small></button>').join('') + '</div>' +
+    '<div>' + (resume ? '<button class="go" id="resume">Resume</button> ' : '') + '<button id="unl">Anchor energy: ' + (save.unlimited ? 'unlimited' : 'limited') + '</button></div>';
+  o.querySelectorAll('[data-l]').forEach(btn => btn.onclick = () => load(+btn.dataset.l));
+  if (resume) $('resume').onclick = closeMenu;
+  $('unl').onclick = () => { save.unlimited = !save.unlimited; persist(); if (resume) load(li, true); else showMenu(); };
+  $('tip').textContent = '';
+}
+function closeMenu() { screen = 'play'; $('overlay').hidden = true; $('tip').textContent = LEVELS[li].tip; hud(); }
+
+function win() {
+  screen = 'win';
+  const secs = +(S.t / 60).toFixed(1), best = save.done[li];
+  save.done[li] = best ? Math.min(best, secs) : secs; persist();
+  [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => beep(f, 0.18, 'triangle', 0.08), i * 90));
+  const last = li === LEVELS.length - 1, o = $('overlay'); o.hidden = false;
+  o.innerHTML = '<h1>' + (last ? 'IN PERFECT <i>SYNC</i>' : 'BOTH <b>SAFE</b>') + '</h1><p>Time ' + secs + 's · anchor used ' + (S.solo / 60).toFixed(1) + 's · falls ' + deaths + '</p>' +
+    '<div><button class="go" id="next">' + (last ? 'All levels' : 'Next level (Enter)') + '</button> <button id="again">Replay</button></div>';
+  $('next').onclick = () => last ? showMenu() : load(li + 1);
+  $('again').onclick = () => load(li);
+}
+
+function burst(x, y, c, n) { for (let i = 0; i < n; i++) parts.push({ x, y, vx: (Math.random() - 0.5) * 7, vy: -Math.random() * 6, life: 30 + Math.random() * 20, c }); }
+
+function update() {
+  frame++;
+  for (const p of parts) { p.x += p.vx; p.y += p.vy; p.vy += 0.3; p.life--; }
+  parts = parts.filter(p => p.life > 0);
+  if (screen !== 'play') return;
+  if (deadFor) { if (--deadFor === 0) load(li, true); return; }
+  if (mode && S.solo >= S.budget) { mode = 0; beep(110, 0.25); }
+  const wasG = [S.a[0].ground, S.a[1].ground], wasD = [S.a[0].docked, S.a[1].docked], wasP = Object.keys(S.pressed).join(), wasC = S.crumble.slice();
+  step(L, S, { l: held.l, r: held.r, j: held.j || jumpTap, mode });
+  jumpTap = false; S.mode = mode;
+  if (S.jumped) beep(280, 0.09, 'square', 0.025, 520);
+  if (Object.keys(S.pressed).join() !== wasP) beep(Object.keys(S.pressed).length ? 180 : 130, 0.1, 'sine', 0.08);
+  S.crumble.forEach((c, i) => { if (c === 0 && wasC[i] !== 0) { const t = L.crumbles[i]; burst(t.x * T + 20, LY[t.w] + t.y * T + 6, '#a08a78', 8); beep(90, 0.1, 'sawtooth', 0.04); } });
+  for (let w = 0; w < 2; w++) if (S.a[w].docked && !wasD[w]) { burst(S.a[w].x + 12, LY[w] + S.a[w].y + 16, WHO[w], 20); beep(880, 0.2, 'sine', 0.09); }
+  if (S.dead) {
+    deaths++; deadFor = 55;
+    for (let w = 0; w < 2; w++) if (S.dead & (1 << w)) burst(S.a[w].x + 12, LY[w] + Math.min(S.a[w].y + 16, 270), WHO[w], 40);
+    beep(300, 0.4, 'sawtooth', 0.08, 50);
+  }
+  hud();
+  if (S.won) win();
+}
+
+/* drawing */
+function rr(x, y, w, h, r) { g.beginPath(); if (g.roundRect) g.roundRect(x, y, w, h, r); else g.rect(x, y, w, h); g.fill(); }
+function spikes(x, y, down) {
+  g.fillStyle = '#ff5468'; g.beginPath();
+  for (let i = 0; i < 4; i++) {
+    const bx = x + i * 10, base = down ? y : y + 40, tip = down ? y + 16 : y + 24;
+    g.moveTo(bx, base); g.lineTo(bx + 5, tip); g.lineTo(bx + 10, base);
+  }
+  g.fill();
+}
+function drawWorld(w) {
+  const oy = LY[w], H = ROWS * T;
+  g.save(); g.beginPath(); g.rect(0, oy, 960, H); g.clip(); g.translate(0, oy);
+  const bg = g.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, w ? '#141033' : '#2a1d22'); bg.addColorStop(1, w ? '#231a52' : '#4a2f26');
+  g.fillStyle = bg; g.fillRect(0, 0, 960, H);
+  g.strokeStyle = 'rgba(255,255,255,.035)'; g.lineWidth = 1;
+  for (let x = 0; x <= COLS; x++) { g.beginPath(); g.moveTo(x * T + .5, 0); g.lineTo(x * T + .5, H); g.stroke(); }
+  g.font = '600 20px system-ui'; g.fillStyle = WHO[w]; g.globalAlpha = .75; g.textAlign = w ? 'right' : 'left';
+  if (showLabels) g.fillText(w ? 'SHADOW · reversed' : 'LIGHT · normal', w ? 948 : 12, 24); g.globalAlpha = 1;
+
+  const gl = L.goal[w], gx = gl.x * T + 20, gy = (gl.y + 1) * T;
+  g.save(); g.shadowColor = WHO[w]; g.shadowBlur = 18; g.strokeStyle = WHO[w]; g.lineWidth = 4;
+  g.beginPath(); g.moveTo(gx - 16, gy); g.lineTo(gx - 16, gy - 30); g.arc(gx, gy - 30, 16, Math.PI, 0); g.lineTo(gx + 16, gy); g.stroke();
+  g.globalAlpha = .18 + .1 * Math.sin(frame / 14); g.fillStyle = WHO[w]; g.fill(); g.restore();
+
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const c = L.grid[w][y][x], px = x * T, py = y * T;
+    if (c === '#') {
+      g.fillStyle = w ? '#4a3d8f' : '#8a5a3a'; g.fillRect(px, py, T, T);
+      g.fillStyle = w ? '#6e5cc9' : '#c2854d'; g.fillRect(px, py, T, 5);
+      g.fillStyle = 'rgba(0,0,0,.18)'; g.fillRect(px + T - 3, py + 5, 3, T - 5);
+    } else if (c === '^') spikes(px, py, false);
+    else if (c === 'v') spikes(px, py, true);
+    else if (c[0] === '~') {
+      const tm = S.crumble[+c.slice(1)];
+      if (tm !== 0) {
+        const j = tm > 0 ? (frame % 4 < 2 ? 2 : -2) : 0;
+        g.fillStyle = tm > 0 ? '#c49a7a' : '#8d7a74'; rr(px + 1 + j, py, T - 2, 14, 3);
+        g.strokeStyle = '#2b1f1c'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(px + 12 + j, py); g.lineTo(px + 19 + j, py + 8); g.lineTo(px + 15 + j, py + 14); g.moveTo(px + 30 + j, py); g.lineTo(px + 27 + j, py + 9); g.stroke();
+      }
+    }
+  }
+  for (const p of L.plates) if (p.w === w) {
+    const down = S.pressed[p.k], px = p.x * T, py = (p.y + 1) * T;
+    g.fillStyle = KEYC[p.k]; rr(px + 5, py - (down ? 4 : 9), 30, down ? 4 : 9, 2);
+    g.font = '700 20px system-ui'; g.textAlign = 'center'; g.fillText(p.k.toUpperCase(), px + 20, py - 16);
+  }
+  for (const d of L.doors) if (d.w === w) {
+    const px = d.x * T, py = d.y * T;
+    g.fillStyle = KEYC[d.k]; g.strokeStyle = KEYC[d.k];
+    if (S.open[d.k]) { g.globalAlpha = .3; g.setLineDash([4, 6]); g.lineWidth = 2; g.strokeRect(px + 10, py + 1, 20, T - 2); g.setLineDash([]); }
+    else { for (let i = 0; i < 3; i++) g.fillRect(px + 9 + i * 9, py, 4, T); g.fillRect(px + 6, py + 18, 28, 3); }
+    g.globalAlpha = 1;
+    if (d.y === 2) { g.fillStyle = '#0d0b16'; rr(px + 9, py + 9, 22, 22, 5); g.fillStyle = KEYC[d.k]; g.font = '700 19px system-ui'; g.textAlign = 'center'; g.fillText(d.k.toUpperCase(), px + 20, py + 25); }
+  }
+  for (const l of L.lasers) if (l.w === w) {
+    const px = l.x * T + 20, y0 = l.y0 * T, y1 = (l.y1 + 1) * T, ph = laserPhase(l, S.t);
+    g.fillStyle = '#c9c2dd'; g.fillRect(px - 10, y0, 20, 7);
+    if (laserOn(l, S.t)) { g.save(); g.shadowColor = '#ff2e63'; g.shadowBlur = 16; g.fillStyle = '#ff2e63'; g.fillRect(px - 3, y0 + 7, 6, y1 - y0 - 7); g.fillStyle = '#fff'; g.fillRect(px - 1, y0 + 7, 2, y1 - y0 - 7); g.restore(); }
+    else {
+      const soon = l.period - ph < 40;
+      g.strokeStyle = soon && frame % 8 < 4 ? '#ff2e63' : 'rgba(255,46,99,.25)'; g.lineWidth = soon ? 2 : 1;
+      g.setLineDash([3, 7]); g.beginPath(); g.moveTo(px, y0 + 7); g.lineTo(px, y1); g.stroke(); g.setLineDash([]);
+    }
+  }
+  for (const s of L.saws) if (s.w === w) {
+    g.strokeStyle = 'rgba(255,255,255,.18)'; g.lineWidth = 2; g.beginPath(); g.moveTo(s.x0 * T + 20, s.y0 * T + 20); g.lineTo(s.x1 * T + 20, s.y1 * T + 20); g.stroke();
+    const p = sawPos(s, S.t);
+    g.save(); g.translate(p.x, p.y); g.rotate(S.t / 6); g.fillStyle = '#dcd7ea'; g.beginPath();
+    for (let i = 0; i < 20; i++) { const r = i % 2 ? 13 : 18, a = i * Math.PI / 10; g.lineTo(Math.cos(a) * r, Math.sin(a) * r); }
+    g.fill(); g.fillStyle = '#ff5468'; g.beginPath(); g.arc(0, 0, 5, 0, 7); g.fill(); g.restore();
+  }
+  const a = S.a[w];
+  if (!(S.dead & (1 << w))) {
+    const moving = mode === 0 || mode === w + 1;
+    g.save(); g.translate(a.x, a.y);
+    g.globalAlpha = moving || a.docked ? 1 : .6;
+    g.shadowColor = WHO[w]; g.shadowBlur = moving && !a.docked ? 16 : 0;
+    g.fillStyle = WHO[w]; rr(0, 0, PW, PH, [12, 12, 4, 4]); g.shadowBlur = 0;
+    g.fillStyle = w ? '#fff' : '#2a1400';
+    const e = a.face * (w ? 1 : 1) * 3;
+    g.fillRect(6 + e, 9, 4, 7); g.fillRect(14 + e, 9, 4, 7);
+    g.restore();
+    if (!moving && !a.docked) { g.fillStyle = '#fff'; g.font = '22px system-ui'; g.textAlign = 'center'; g.fillText('⚓', a.x + 12, a.y - 6); }
+  }
+  g.restore();
+}
+function draw() {
+  g.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+  drawWorld(0); drawWorld(1);
+  g.fillStyle = '#07060d'; g.fillRect(0, 280, 960, 40);
+  const m = g.createLinearGradient(0, 0, 960, 0); m.addColorStop(0, WHO[0]); m.addColorStop(1, WHO[1]);
+  g.fillStyle = m; g.fillRect(0, 299, 960, 2);
+  for (const p of parts) { g.globalAlpha = Math.min(1, p.life / 25); g.fillStyle = p.c; g.fillRect(p.x, p.y, 4, 4); }
+  g.globalAlpha = 1;
+}
+
+/* input */
+const KEYS = { ArrowLeft: 'l', KeyA: 'l', ArrowRight: 'r', KeyD: 'r', ArrowUp: 'j', KeyW: 'j', Space: 'j' };
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'KeyM' || e.code === 'KeyP') { if (screen === 'paused') closeMenu(); else showMenu(); return; }
+  if (screen === 'win' && e.code === 'Enter') { e.preventDefault(); $('next').click(); return; }
+  if (screen !== 'play') return;
+  const k = KEYS[e.code];
+  if (k) { e.preventDefault(); held[k] = true; if (k === 'j' && !e.repeat) jumpTap = true; }
+  else if (e.repeat) return;
+  else if (e.code === 'KeyQ' || e.code === 'KeyE' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') setMode((mode + 1) % 3);
+  else if (/^(Digit|Numpad)[123]$/.test(e.code)) setMode(+e.code.slice(-1) - 1);
+  else if (e.code === 'KeyR') load(li, true);
+});
+addEventListener('keyup', e => { const k = KEYS[e.code]; if (k) held[k] = false; });
+addEventListener('blur', () => { held.l = held.r = held.j = false; });
+for (const b of document.querySelectorAll('#touch button')) {
+  const k = b.dataset.k;
+  b.addEventListener('pointerdown', e => { e.preventDefault(); if (k === 's') setMode((mode + 1) % 3); else { held[k] = true; if (k === 'j') jumpTap = true; } });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, () => { if (k !== 's') held[k] = false; });
+  b.addEventListener('contextmenu', e => e.preventDefault());
+}
+if (matchMedia('(pointer:coarse)').matches) document.body.classList.add('touch');
+addEventListener('touchstart', () => document.body.classList.add('touch'), { once: true, passive: true });
+document.querySelectorAll('#modes button').forEach(b => b.onclick = () => { setMode(+b.dataset.m); b.blur(); });
+$('restart').onclick = e => { e.target.blur(); if (screen !== 'menu') load(li, true); };
+$('menu').onclick = e => { e.target.blur(); showMenu(); };
+$('mute').onclick = e => { e.target.blur(); save.muted = !save.muted; persist(); hud(); };
+
+/* sound unlock (iOS needs a touch or click) */
+function unlock() { try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state !== 'running') ac.resume(); } catch (e) {} }
+addEventListener('touchend', unlock); addEventListener('click', unlock);
+addEventListener('contextmenu', e => e.preventDefault());
+
+/* fit the 8:5 board into whatever frame the portal gives us */
+function fit() {
+  const box = $('wrap'), w = Math.floor(Math.min(box.clientWidth, box.clientHeight * 1.6)), h = Math.floor(w / 1.6);
+  $('stage').style.width = w + 'px'; $('stage').style.height = h + 'px';
+  SCALE = w * Math.min(2, window.devicePixelRatio || 1) / 960;
+  cv.width = Math.round(960 * SCALE); cv.height = Math.round(600 * SCALE);
+  document.body.classList.toggle('narrow', w < 560);
+}
+addEventListener('resize', fit);
+
+/* fixed 60 Hz loop: same speed on any monitor */
+let prev = performance.now(), acc = 0, paused = false;
+function loop(now) {
+  if (!paused) {
+    acc += Math.min(100, now - prev);
+    while (acc >= 1000 / 60) { update(); acc -= 1000 / 60; }
+    draw();
+  }
+  prev = now; requestAnimationFrame(loop);
+}
+const first = LEVELS.findIndex((d, i) => !save.done[i]);
+fit(); load(first < 0 ? 0 : first); fit();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
